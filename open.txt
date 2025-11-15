@@ -1,0 +1,98 @@
+# Edge Impulse - OpenMV Image Classification Example
+# 口罩检测版本 - 使用字符串通信协议
+
+import sensor, time, ml, uos, gc
+from pyb import UART
+
+# 初始化UART3，波特率115200
+uart = UART(3, 115200)
+uart.init(115200, bits=8, parity=None, stop=1)
+
+sensor.reset()
+sensor.set_pixformat(sensor.RGB565)
+sensor.set_framesize(sensor.QVGA)
+sensor.set_windowing((240, 240))
+sensor.skip_frames(time=2000)
+
+net = None
+labels = None
+
+try:
+    net = ml.Model("trained.tflite", load_to_fb=uos.stat('trained.tflite')[6] > (gc.mem_free() - (64*1024)))
+except Exception as e:
+    print(e)
+    raise Exception('Failed to load "trained.tflite"')
+
+try:
+    labels = [line.rstrip('\n') for line in open("labels.txt")]
+except Exception as e:
+    print(e)
+    raise Exception('Failed to load "labels.txt"')
+
+clock = time.clock()
+
+def send_result_to_stm32(label, confidence):
+    """发送检测结果给STM32 - 使用字符串格式"""
+    confidence_int = int(confidence * 100)
+    if confidence_int > 100:
+        confidence_int = 100
+    elif confidence_int < 0:
+        confidence_int = 0
+
+    # 构建字符串数据：格式为 "标签,置信度百分比\n"
+    data_str = "%s,%d\n" % (label, confidence_int)
+
+    bytes_written = uart.write(data_str)
+
+    # 调试信息
+    print("=== Sending to STM32 ===")
+    print("Data string:", data_str.strip())
+    print("Bytes written:", bytes_written)
+    print("========================")
+
+    return bytes_written
+
+# 先发送一次测试数据
+print("=== Initial Test ===")
+send_result_to_stm32("mask", 0.85)  # 测试数据
+time.sleep(1)
+
+last_send_time = time.ticks_ms()
+
+while(True):
+    clock.tick()
+
+    current_time = time.ticks_ms()
+
+    # 每秒执行一次
+    if time.ticks_diff(current_time, last_send_time) >= 1000:
+        img = sensor.snapshot()
+
+        try:
+            predictions = net.predict([img])[0].flatten().tolist()
+            predictions_list = list(zip(labels, predictions))
+        except:
+            predictions_list = []
+
+        # 找到最高概率的类别
+        max_label = "uncertain"
+        max_confidence = 0.0
+        for label, confidence in predictions_list:
+            print("%s = %.3f" % (label, confidence))
+            if confidence > max_confidence:
+                max_confidence = confidence
+                max_label = label
+
+        # 根据检测结果发送数据
+        if max_confidence > 0.6:  # 只有置信度高于60%才发送具体标签
+            send_result_to_stm32(max_label, max_confidence)
+        else:
+            send_result_to_stm32("uncertain", max_confidence)
+
+        print("Result: %s (%.3f)" % (max_label, max_confidence))
+        print("FPS:", clock.fps())
+        print("=" * 40)
+
+        last_send_time = current_time
+
+    time.sleep_ms(10)
